@@ -2,6 +2,11 @@
 
 <!--next-version-placeholder-->
 
+## v1.25.0 (2026-12-01)
+
+### Feature
+* **discover:** scope discovery to the current directory by default
+
 ## v1.24.0 (2026-11-26)
 
 ### Feature
