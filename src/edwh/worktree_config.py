@@ -50,6 +50,19 @@ COPY_BLOCKLIST = (
     ".fuse_*",
 )
 
+# extra junk that git lists as untracked/ignored but nobody wants to see in a removal prompt
+SIDECAR_JUNK = (
+    *COPY_BLOCKLIST,
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".tox",
+    "dist",
+    "build",
+    "*.egg-info",
+    ".DS_Store",
+)
+
 NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
 ENV_VAR_RE = re.compile(r"\$\{?(\w+)")
 CADDY_SITE_LABEL_RE = re.compile(r"caddy(?:_\d+)?", re.IGNORECASE)
@@ -398,3 +411,29 @@ def suggest_copy_entries(gitignore: str, root: Path) -> list[str]:
             suggestions.insert(0, default)
 
     return suggestions
+
+
+def sidecar_paths(paths: t.Iterable[str]) -> list[str]:
+    """
+    Normalise paths that a worktree removal would destroy, dropping obvious build junk.
+
+    Git reports paths relative to the worktree root; anything absolute or escaping it is rejected.
+    Both whole paths and individual components are matched, so a `.pyc` inside `__pycache__` and a
+    cache directory itself are treated the same way.
+    """
+    kept: set[str] = set()
+    for raw in paths:
+        value = raw.strip().replace("\\", "/")
+        while value.startswith("./"):
+            value = value[2:]
+        parts = value.split("/")
+        if not value or value.startswith("/") or any(part in ("", ".", "..", ".git") for part in parts):
+            continue
+        if any(
+            fnmatch.fnmatch(part, pattern) or fnmatch.fnmatch(value, pattern)
+            for part in parts
+            for pattern in SIDECAR_JUNK
+        ):
+            continue
+        kept.add(value)
+    return sorted(kept)

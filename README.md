@@ -155,6 +155,13 @@ cd $(edwh worktree.path feature/login)
 edwh worktree.rm feature/login         # containers, volumes, directory and branch
 ```
 
+Before removing a worktree, `worktree.rm` lists modified, untracked and gitignored files (build junk
+such as caches, `venv` and `node_modules` is filtered out) and asks for confirmation. After a yes —
+or with `--yes`, which skips only the question — it first archives those files to a `.tar.gz` under
+`/tmp/opencode/`, reports the path and contents, and then tears the worktree down. If a terminal is
+unavailable, it refuses to remove anything. `--ignore-sidecar` skips the listing and the archive;
+the check for uncommitted work and unpushed commits remains.
+
 Worktrees live under `~/.cache/edwh/worktrees/<repo>-<slug>`; override with `$EDWH_WORKTREE_ROOT`
 or `root` in the config. The slugified directory name keeps `$PROJECT`, the compose project and the
 volume/container prefixes identical.

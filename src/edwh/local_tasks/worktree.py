@@ -14,11 +14,15 @@ with no I/O at all.
 """
 
 import asyncio
+import os
 import readline  # noqa F401 - enables libedit-backed navigation for input()
 import shlex
 import shutil
 import sys
+import tarfile
+import tempfile
 import typing as t
+from datetime import datetime
 from pathlib import Path
 
 import invoke
@@ -74,6 +78,7 @@ from ..worktree_config import (
     render_env_templates,
     render_template,
     service_of,
+    sidecar_paths,
     slugify,
     suggest_copy_entries,
     worktree_dirname,
@@ -223,6 +228,59 @@ def has_unpushed_work(c: Context, path: Path) -> str:
     if unpushed := _git(c, "log --oneline @{u}..HEAD", cwd=path, warn=True):
         reasons.append(f"{len(unpushed.splitlines())} unpushed commit(s)")
     return ", ".join(reasons)
+
+
+def sidecar_archive_dir() -> Path:
+    """Where removal archives live: under /tmp, so a reboot clears them."""
+    preferred = Path("/tmp/opencode")
+    return preferred if preferred.is_dir() else Path(tempfile.gettempdir())
+
+
+def _git_paths(c: Context, command: str, cwd: Path) -> list[str]:
+    """NUL-delimited git paths; no strip(), since filenames may contain whitespace."""
+    result = c.run(f"git -C {shlex.quote(str(cwd))} {command}", hide=True, warn=True)
+    return result.stdout.split("\0") if result else []
+
+
+def sidecar_files(c: Context, path: Path) -> list[str]:
+    """Files a removal would destroy, relative to `path`: modified, untracked and ignored."""
+    found = _git_paths(c, "diff --name-only -z HEAD", path)
+    found += _git_paths(c, "ls-files --others --exclude-standard -z", path)
+    found += _git_paths(c, "ls-files --others --ignored --exclude-standard -z", path)
+    return sidecar_paths(found)
+
+
+def archive_sidecars(path: Path, files: t.Sequence[str], branch: str) -> Path:
+    """Tar sidecar files before anything destructive happens; fail closed if that is impossible."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    prefix = f"ew-worktree-{slugify(branch)}-"
+    fd, name = tempfile.mkstemp(prefix=prefix, suffix=f"-{stamp}.tar.gz", dir=str(sidecar_archive_dir()))
+    os.close(fd)
+    archive = Path(name)
+    added: list[str] = []
+    try:
+        with tarfile.open(archive, "w:gz") as tar:
+            for rel in files:
+                source = path / rel
+                if not (source.exists() or source.is_symlink()):
+                    continue
+                tar.add(source, arcname=rel, recursive=False)
+                added.append(rel)
+    except OSError as error:
+        archive.unlink(missing_ok=True)
+        raise WorktreeError(f"Could not archive sidecar files from {path}: {error}") from error
+    if not added:
+        archive.unlink(missing_ok=True)
+        raise WorktreeError(f"No sidecar files could be archived from {path}; refusing to remove it.")
+    return archive
+
+
+def _print_sidecars(files: t.Sequence[str], limit: int = 20) -> None:
+    """Show the list a caller has to judge, without flooding the terminal."""
+    for rel in files[:limit]:
+        print(f"    {rel}")
+    if len(files) > limit:
+        print(f"    ... and {len(files) - limit} more")
 
 
 # -- config -------------------------------------------------------------------------------
@@ -1040,16 +1098,25 @@ def show_path(c: Context, branch: str) -> None:
 @task(
     name="rm",
     aliases=("remove", "delete"),
-    flags={"keep_branch": ("keep-branch",)},
+    flags={"keep_branch": ("keep-branch",), "ignore_sidecar": ("ignore-sidecar",)},
     help={
         "branch": "Branch whose worktree should be removed.",
-        "yes": "Do not ask for confirmation, even when work would be lost.",
+        "yes": "Do not ask for confirmation; sidecar files are still archived.",
         "keep_branch": "Keep the git branch, only remove the worktree and its containers.",
+        "ignore_sidecar": "Skip sidecar detection and archiving; the check for uncommitted work remains.",
     },
 )
-def rm(c: Context, branch: str, yes: bool = False, keep_branch: bool = False) -> None:
+def rm(
+    c: Context,
+    branch: str,
+    yes: bool = False,
+    keep_branch: bool = False,
+    ignore_sidecar: bool = False,
+) -> None:
     """
     Tear a worktree down: containers, volumes, directory and (unless --keep-branch) the branch.
+
+    Changed, untracked and ignored files are listed before removal and archived to /tmp first.
     """
     repo = repo_root(c)
     entry = find_worktree(c, branch)
@@ -1067,16 +1134,31 @@ def rm(c: Context, branch: str, yes: bool = False, keep_branch: bool = False) ->
     if path.resolve() == repo.resolve():
         raise WorktreeError("Refusing to remove the main checkout.")
 
-    if not yes and (risk := has_unpushed_work(c, path)):
-        cprint(f"{path} has {risk}.", color="red")
+    sidecars = [] if ignore_sidecar else sidecar_files(c, path)
+    risk = has_unpushed_work(c, path)
+    if not yes and (risk or sidecars):
+        if risk:
+            cprint(f"{path} has {risk}.", color="red")
+        if sidecars:
+            cprint(f"{path} has {len(sidecars)} sidecar file(s) that would be deleted:", color="red")
+            _print_sidecars(sidecars)
         try:
             agreed = confirm(colored(f"Really remove {branch}? [yN] ", "red"), default=False)
         except EOFError:
             # no one to ask (piped/CI): never discard work on a guess
             agreed = False
         if not agreed:
-            cprint("Aborted. Use --yes to remove it anyway.", color="yellow")
+            hint = "" if ignore_sidecar else " (sidecars are then archived)"
+            cprint(f"Aborted. Use --yes to remove it anyway{hint}.", color="yellow")
             return
+
+    archive: Path | None = None
+    if sidecars:
+        # before compose/volume teardown: once those are gone the data cannot be recovered
+        archive = archive_sidecars(path, sidecars, branch)
+        cprint(f"Archived {len(sidecars)} sidecar file(s) to {archive}:", color="green")
+        _print_sidecars(sidecars)
+    note = f" Sidecar archive: {archive}." if archive else ""
 
     volumes = _volumes_of(c, path)
 
@@ -1114,25 +1196,25 @@ def rm(c: Context, branch: str, yes: bool = False, keep_branch: bool = False) ->
     _git(c, "worktree prune", cwd=repo, warn=True)
 
     if orphaned:
-        cprint(f"Removed unregistered worktree directory; branch {branch} was left untouched.", color="green")
+        cprint(f"Removed unregistered worktree directory; branch {branch} was left untouched.{note}", color="green")
         return
 
     # the argument may have been a slug or a directory name, so delete the branch git reported
     branch = entry["branch"]
 
     if keep_branch:
-        cprint(f"Removed worktree, kept branch {branch}.", color="green")
+        cprint(f"Removed worktree, kept branch {branch}.{note}", color="green")
         return
 
     if branch == "(detached)":
-        cprint("Removed worktree; it had no branch.", color="green")
+        cprint(f"Removed worktree; it had no branch.{note}", color="green")
         return
 
     deleted = c.run(f"git -C {shlex.quote(str(repo))} branch -d {shlex.quote(branch)}", hide=True, warn=True)
     if deleted and deleted.ok:
-        cprint(f"Removed worktree and branch {branch}.", color="green")
+        cprint(f"Removed worktree and branch {branch}.{note}", color="green")
     else:
-        cprint(f"Removed worktree; branch {branch} kept (it has unmerged work).", color="yellow")
+        cprint(f"Removed worktree; branch {branch} kept (it has unmerged work).{note}", color="yellow")
 
 
 def _volumes_of(c: Context, path: Path) -> list[str]:

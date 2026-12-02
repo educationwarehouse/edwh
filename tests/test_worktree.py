@@ -1,8 +1,10 @@
 import asyncio
 import os
 import subprocess
+import tarfile
 import typing as t
 from pathlib import Path
+from types import SimpleNamespace
 
 import invoke
 import pytest
@@ -10,13 +12,16 @@ import yaml
 from ewok import Context
 
 from src.edwh.helpers import viewport
+from src.edwh.local_tasks import worktree as wt
 from src.edwh.local_tasks.worktree import (
     WorktreeError,
     _ask_template,
     _step_git_add,
+    archive_sidecars,
     branch_exists,
     owned_volume_names,
     resolve_seed,
+    sidecar_files,
 )
 from src.edwh.pipeline import Run
 from src.edwh.tasks import (
@@ -45,6 +50,7 @@ from src.edwh.worktree_config import (
     published_port_keys,
     render_env_templates,
     render_template,
+    sidecar_paths,
     slugify,
     suggest_copy_entries,
     worktree_dirname,
@@ -658,3 +664,136 @@ def test_resolve_seed_rejects_contradicting_arguments():
 def test_resolve_seed_rejects_an_unknown_strategy():
     with pytest.raises(WorktreeError, match="Unknown seed"):
         resolve_seed("clone", seed="nope")
+
+
+# -- sidecars on removal ------------------------------------------------------------------
+
+
+def _no_volumes(_c, _path):
+    return []
+
+
+def _failed_compose(_c, _path, *_args):
+    return SimpleNamespace(ok=False, stdout="", stderr="")
+
+
+def _must_not_confirm(*_args, **_kwargs):
+    pytest.fail("--yes must not ask")
+
+
+def _must_not_touch_sidecars(*_args, **_kwargs):
+    pytest.fail("sidecar handling should have been skipped")
+
+
+def test_sidecar_paths_filters_junk_and_escaping_paths():
+    found = sidecar_paths(
+        [
+            "./.env",
+            ".toml",
+            "data/db.sqlite",
+            "note.txt",
+            "note.txt",
+            "__pycache__/mod.pyc",
+            ".venv/lib/library.py",
+            "dist/app.whl",
+            "../escape",
+            "/etc/passwd",
+            ".git/config",
+        ]
+    )
+
+    assert found == [".env", ".toml", "data/db.sqlite", "note.txt"]
+
+
+def test_sidecar_files_collects_modified_untracked_and_ignored(repo_with_worktree):
+    _, linked, _ = repo_with_worktree
+    (linked / "README").write_text("changed")
+    (linked / "note.txt").write_text("new")
+    (linked / ".gitignore").write_text("data/\n")
+    (linked / "data").mkdir()
+    (linked / "data" / "db.sqlite").write_text("db")
+
+    assert {"README", "note.txt", ".gitignore", "data/db.sqlite"} <= set(sidecar_files(_ctx(), linked))
+
+
+def test_rm_lists_sidecars_and_aborts_when_declined(repo_with_worktree, monkeypatch, capsys):
+    main, linked, _ = repo_with_worktree
+    (linked / "note.txt").write_text("keep me")
+    monkeypatch.chdir(main)
+    prompts: list[str] = []
+    monkeypatch.setattr(wt, "confirm", lambda prompt, **_: prompts.append(prompt) or False)
+
+    wt.rm(_ctx(), "feature-x")
+
+    output = capsys.readouterr().out
+    assert linked.exists(), "declining must not remove anything"
+    assert "sidecar file(s)" in output
+    assert ".env" in output and "note.txt" in output
+    assert prompts and "feature-x" in prompts[0]
+
+
+def test_rm_with_ignore_sidecar_does_not_promise_an_archive(repo_with_worktree, monkeypatch, capsys):
+    main, linked, _ = repo_with_worktree
+    (linked / "note.txt").write_text("keep me")
+    monkeypatch.chdir(main)
+    monkeypatch.setattr(wt, "confirm", lambda _prompt, **_: False)
+
+    wt.rm(_ctx(), "feature-x", ignore_sidecar=True)
+
+    output = capsys.readouterr().out
+    assert "Aborted. Use --yes to remove it anyway." in output
+    assert "sidecars are then archived" not in output
+    assert "sidecar file(s)" not in output
+    assert linked.exists()
+
+
+def test_rm_with_yes_archives_sidecars_before_teardown(repo_with_worktree, monkeypatch, capsys, tmp_path):
+    main, linked, _ = repo_with_worktree
+    (linked / "note.txt").write_text("keep me")
+    archives = tmp_path / "archives"
+    archives.mkdir()
+    monkeypatch.setattr(wt, "sidecar_archive_dir", lambda: archives)
+    monkeypatch.setattr(wt, "_volumes_of", _no_volumes)
+    monkeypatch.setattr(wt, "compose_result", _failed_compose)
+    monkeypatch.setattr(wt, "confirm", _must_not_confirm)
+    monkeypatch.chdir(main)
+
+    wt.rm(_ctx(), "feature-x", yes=True)
+
+    output = capsys.readouterr().out
+    created = list(archives.glob("*.tar.gz"))
+    assert len(created) == 1
+    assert str(created[0]) in output
+    with tarfile.open(created[0]) as tar:
+        assert {".env", "note.txt"} <= set(tar.getnames())
+    assert linked.exists(), "a failed teardown must leave the worktree in place"
+
+
+def test_ignore_sidecar_skips_detection_and_archive(repo_with_worktree, monkeypatch, capsys, tmp_path):
+    main, linked, _ = repo_with_worktree
+    (linked / "note.txt").write_text("keep me")
+    archives = tmp_path / "archives"
+    archives.mkdir()
+    monkeypatch.setattr(wt, "sidecar_archive_dir", lambda: archives)
+    monkeypatch.setattr(wt, "_volumes_of", _no_volumes)
+    monkeypatch.setattr(wt, "compose_result", _failed_compose)
+
+    monkeypatch.setattr(wt, "sidecar_files", _must_not_touch_sidecars)
+    monkeypatch.setattr(wt, "archive_sidecars", _must_not_touch_sidecars)
+    monkeypatch.chdir(main)
+
+    wt.rm(_ctx(), "feature-x", yes=True, ignore_sidecar=True)
+
+    output = capsys.readouterr().out
+    assert not list(archives.iterdir())
+    assert "sidecar file(s)" not in output
+    assert "Archived" not in output
+
+
+def test_archive_sidecars_fails_closed_when_nothing_exists(tmp_path, monkeypatch):
+    monkeypatch.setattr(wt, "sidecar_archive_dir", lambda: tmp_path)
+
+    with pytest.raises(WorktreeError, match="No sidecar files"):
+        archive_sidecars(tmp_path, ["gone.txt"], "feature-x")
+
+    assert not list(tmp_path.glob("*.tar.gz"))
