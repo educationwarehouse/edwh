@@ -2,6 +2,11 @@
 
 <!--next-version-placeholder-->
 
+## v1.26.1 (2026-12-02)
+
+### Fix
+* **cli:** avoid closed-stdin responder errors in unattended runs
+
 ## v1.26.0 (2026-12-02)
 
 ### Features
