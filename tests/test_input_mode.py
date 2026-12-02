@@ -5,8 +5,10 @@ EDWH_INPUT_MODE: interactive input, unattended defaults, or unattended input rep
 import json
 from pathlib import Path
 
+import ewok
 import pytest
 
+from src.edwh import tasks as edwh_tasks
 from src.edwh.cli import program
 from src.edwh.helpers import (
     confirm,
@@ -304,3 +306,17 @@ def test_only_the_setup_task_is_marked(monkeypatch):
 
     assert "non_interactive" not in kwargs["worktree.setup"]
     assert kwargs["setup"]["non_interactive"] is True
+
+
+def test_unattended_execute_disables_stdin_for_every_task(monkeypatch):
+    """A sudo/password responder must never write to a stdin Invoke closed at EOF."""
+    monkeypatch.setattr(edwh_tasks, "nobody_can_type_input", lambda: True)
+    monkeypatch.setattr(ewok.App, "execute", lambda _self: None)
+    program.create_config()
+    program.parse_core(["edwh", "worktree.setup"])
+    program.parse_collection()
+    program.parse_tasks()
+
+    program.execute()
+
+    assert program.config.run.in_stream is False

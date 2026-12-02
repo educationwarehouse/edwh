@@ -79,6 +79,12 @@ class EddieApp(ewok.App):
         Tasks that report their own result (e.g. `lint`) take precedence, see `write_task_result`.
         A task can mark itself as failed without raising by returning a dict with `"ok": False`.
         """
+        if tasks.nobody_can_type_input():
+            # Unattended runs have no stdin to mirror into child processes: Invoke closes it at EOF,
+            # after which a sudo/password responder writing to it raises `ValueError` (closed file).
+            # The run config is shared by every task in this invocation, so one setting covers them all.
+            self.config.run.in_stream = False
+
         if not os.environ.get(RESULT_FILE_ENV):
             return super().execute()
 
