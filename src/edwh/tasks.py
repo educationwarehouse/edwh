@@ -102,6 +102,7 @@ from .helpers import generate_password as _generate_password
 # ^ keep imports for other tasks to register them!
 from .meta import is_installed, plugins, self_update  # noqa
 from .stats import show_stats
+from .watch_progress import watch_progress  # noqa F401 - import to register the task
 
 
 def copy_fallback_toml(
