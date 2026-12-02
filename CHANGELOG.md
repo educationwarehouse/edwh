@@ -2,6 +2,12 @@
 
 <!--next-version-placeholder-->
 
+## v1.26.0 (2026-12-02)
+
+### Features
+* **watch-progress:** detect stalled output for background commands
+* **worktree:** list and archive sidecar files before removal
+
 ## v1.25.0 (2026-12-01)
 
 ### Feature
