@@ -1,7 +1,9 @@
 import json
 import typing as t
 
+import invoke
 import pytest
+from ewok import Context
 
 from edwh.discover import Discover
 
@@ -13,31 +15,28 @@ ACTIVE_PROJECTS = [
 ]
 
 
-class _Result:
-    def __init__(self, stdout: str = "", ok: bool = True) -> None:
-        self.stdout = stdout
-        self.ok = ok
-
-
-class FakeContext:
+class FakeContext(Context):
     """Answers the handful of shell commands discover runs, and records them."""
 
-    def __init__(self, find_output: str = "", compose_ls: list[dict[str, str]] | None = None) -> None:
-        self.find_output = find_output
-        self.compose_ls = compose_ls or []
-        self.commands: list[str] = []
+    find_output: str
+    compose_ls: list[dict[str, str]]
+    commands: list[str]
 
-    def run(self, command: str, **_: t.Any) -> _Result:
+    def __init__(self, find_output: str = "", compose_ls: list[dict[str, str]] | None = None) -> None:
+        invoke.Context.__init__(self)
+        self._set(find_output=find_output, compose_ls=compose_ls or [], commands=[])
+
+    def run(self, command: str, **_: t.Any) -> invoke.Result:
         self.commands.append(command)
         if command == "hostname":
-            return _Result("testhost")
+            return invoke.Result(stdout="testhost")
         if command == "pwd -P":
-            return _Result(WORKDIR)
+            return invoke.Result(stdout=WORKDIR)
         if command.startswith("find "):
-            return _Result(self.find_output)
+            return invoke.Result(stdout=self.find_output)
         if "ls --format json" in command:
-            return _Result(json.dumps(self.compose_ls))
-        return _Result("", ok=False)
+            return invoke.Result(stdout=json.dumps(self.compose_ls))
+        return invoke.Result(exited=1)
 
 
 def projects(discover: Discover) -> list[str]:
@@ -46,7 +45,7 @@ def projects(discover: Discover) -> list[str]:
 
 def test_default_never_asks_docker_for_machine_projects() -> None:
     ctx = FakeContext(find_output="./docker-compose.yml\n", compose_ls=ACTIVE_PROJECTS)
-    d = Discover(ctx)  # type: ignore[arg-type]
+    d = Discover(ctx)
 
     assert projects(d) == ["docker-compose.yml"]
     assert not any("ls --format json" in c for c in ctx.commands)
@@ -55,7 +54,7 @@ def test_default_never_asks_docker_for_machine_projects() -> None:
 
 def test_machine_includes_all_active_projects() -> None:
     ctx = FakeContext(find_output="./docker-compose.yml\n", compose_ls=ACTIVE_PROJECTS)
-    d = Discover(ctx, machine=True)  # type: ignore[arg-type]
+    d = Discover(ctx, machine=True)
 
     found = projects(d)
     assert f"{WORKDIR}/app/docker-compose.yml" in found
@@ -64,7 +63,7 @@ def test_machine_includes_all_active_projects() -> None:
 
 def test_path_scopes_find_to_that_directory() -> None:
     ctx = FakeContext()
-    Discover(ctx, path="sub dir").find_compose_projects()  # type: ignore[arg-type]
+    Discover(ctx, path="sub dir").find_compose_projects()
 
     find_cmd = next(c for c in ctx.commands if c.startswith("find "))
     assert find_cmd.startswith(
@@ -74,7 +73,7 @@ def test_path_scopes_find_to_that_directory() -> None:
 
 def test_path_with_machine_filters_active_projects_to_scope() -> None:
     ctx = FakeContext(compose_ls=ACTIVE_PROJECTS)
-    d = Discover(ctx, machine=True, path="app")  # type: ignore[arg-type]
+    d = Discover(ctx, machine=True, path="app")
 
     found = projects(d)
     assert f"{WORKDIR}/app/docker-compose.yml" in found
@@ -84,7 +83,7 @@ def test_path_with_machine_filters_active_projects_to_scope() -> None:
 @pytest.mark.parametrize("path", [".", "./"])
 def test_dot_path_keeps_the_repository_as_scope(path: str) -> None:
     ctx = FakeContext(compose_ls=ACTIVE_PROJECTS)
-    d = Discover(ctx, machine=True, path=path)  # type: ignore[arg-type]
+    d = Discover(ctx, machine=True, path=path)
 
     found = projects(d)
     assert f"{WORKDIR}/app/docker-compose.yml" in found

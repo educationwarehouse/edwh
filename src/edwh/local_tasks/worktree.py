@@ -41,6 +41,7 @@ from ..helpers import (
     confirm,
     interactive_selected_checkbox_values,
     interactive_selected_radio_value,
+    plural,
 )
 from ..pipeline import Run, Step, drive
 from ..tasks import (
@@ -72,12 +73,14 @@ from ..worktree_config import (
     env_vars_in_host_labels,
     example_values,
     hostingdomains,
+    is_sidecar_junk,
     keys_to_reset,
     matches_reset,
     published_port_keys,
     render_env_templates,
     render_template,
     service_of,
+    sidecar_archive_dir,
     sidecar_paths,
     slugify,
     suggest_copy_entries,
@@ -230,53 +233,93 @@ def has_unpushed_work(c: Context, path: Path) -> str:
     return ", ".join(reasons)
 
 
-def sidecar_archive_dir() -> Path:
-    """Where removal archives live: under /tmp, so a reboot clears them."""
-    preferred = Path("/tmp/opencode")
-    return preferred if preferred.is_dir() else Path(tempfile.gettempdir())
-
-
 def _git_paths(c: Context, command: str, cwd: Path) -> list[str]:
-    """NUL-delimited git paths; no strip(), since filenames may contain whitespace."""
+    """Run a NUL-delimited git listing. Paths are not stripped: filenames may contain whitespace."""
     result = c.run(f"git -C {shlex.quote(str(cwd))} {command}", hide=True, warn=True)
     return result.stdout.split("\0") if result else []
 
 
 def sidecar_files(c: Context, path: Path) -> list[str]:
-    """Files a removal would destroy, relative to `path`: modified, untracked and ignored."""
-    found = _git_paths(c, "diff --name-only -z HEAD", path)
-    found += _git_paths(c, "ls-files --others --exclude-standard -z", path)
-    found += _git_paths(c, "ls-files --others --ignored --exclude-standard -z", path)
+    """
+    Paths under `path` that removal would destroy: modified, untracked and ignored.
+
+    Deleted files are left out (nothing to save). Untracked and ignored directories are listed
+    once as `dir/` instead of file by file, so a data directory doesn't flood the prompt.
+    """
+    others = "ls-files --others --exclude-standard --directory --no-empty-directory -z"
+    found = _git_paths(c, "diff --name-only --diff-filter=d -z HEAD", path)
+    found += _git_paths(c, others, path)
+    found += _git_paths(c, f"{others} --ignored", path)
     return sidecar_paths(found)
 
 
-def archive_sidecars(path: Path, files: t.Sequence[str], branch: str) -> Path:
-    """Tar sidecar files before anything destructive happens; fail closed if that is impossible."""
+def _sidecar_sources(path: Path, entries: t.Sequence[str], unreadable: list[str]) -> t.Iterator[tuple[Path, str]]:
+    """
+    Expand sidecar entries (files and `dir/`) into (absolute path, archive name) pairs, skipping junk.
+
+    Subdirectories that cannot be listed are appended to `unreadable`.
+    """
+    for entry in entries:
+        source = path / entry
+        if not source.is_dir() or source.is_symlink():
+            yield source, entry.rstrip("/")
+            continue
+
+        def report(error: OSError) -> None:
+            unreadable.append(Path(str(error.filename)).relative_to(path).as_posix() + "/")
+
+        for root, dirs, names in os.walk(source, onerror=report):
+            dirs[:] = [d for d in dirs if not is_sidecar_junk(d)]
+            for name in names:
+                file = Path(root) / name
+                rel = file.relative_to(path).as_posix()
+                if not is_sidecar_junk(rel):
+                    yield file, rel
+
+
+def archive_sidecars(path: Path, entries: t.Sequence[str], branch: str) -> tuple[Path | None, list[str], list[str]]:
+    """
+    Tar the sidecar files of `path` into $EDWH_WORKTREE_ARCHIVE_DIR (default: the system temp dir).
+
+    Returns the archive (None if every file was unreadable), the files it contains and the paths that
+    could not be read. Unreadable files, such as a bind-mounted database owned by a container user,
+    are skipped rather than blocking removal. Raises WorktreeError when the archive cannot be written,
+    or when there was nothing to archive at all.
+    """
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     prefix = f"ew-worktree-{slugify(branch)}-"
-    fd, name = tempfile.mkstemp(prefix=prefix, suffix=f"-{stamp}.tar.gz", dir=str(sidecar_archive_dir()))
+    try:
+        fd, name = tempfile.mkstemp(prefix=prefix, suffix=f"-{stamp}.tar.gz", dir=sidecar_archive_dir())
+    except OSError as error:
+        raise WorktreeError(f"Could not create a sidecar archive: {error}") from error
     os.close(fd)
     archive = Path(name)
     added: list[str] = []
+    skipped: list[str] = []
     try:
         with tarfile.open(archive, "w:gz") as tar:
-            for rel in files:
-                source = path / rel
+            for source, rel in _sidecar_sources(path, entries, skipped):
                 if not (source.exists() or source.is_symlink()):
                     continue
-                tar.add(source, arcname=rel, recursive=False)
-                added.append(rel)
+                try:
+                    tar.add(source, arcname=rel, recursive=False)
+                except PermissionError:
+                    skipped.append(rel)
+                else:
+                    added.append(rel)
     except OSError as error:
         archive.unlink(missing_ok=True)
-        raise WorktreeError(f"Could not archive sidecar files from {path}: {error}") from error
-    if not added:
-        archive.unlink(missing_ok=True)
-        raise WorktreeError(f"No sidecar files could be archived from {path}; refusing to remove it.")
-    return archive
+        raise WorktreeError(f"Could not write sidecar archive {archive}: {error}") from error
+    if added:
+        return archive, added, skipped
+    archive.unlink(missing_ok=True)
+    if skipped:
+        return None, added, skipped
+    raise WorktreeError(f"No sidecar files could be archived from {path}; refusing to remove it.")
 
 
 def _print_sidecars(files: t.Sequence[str], limit: int = 20) -> None:
-    """Show the list a caller has to judge, without flooding the terminal."""
+    """Print up to `limit` paths and how many more there are."""
     for rel in files[:limit]:
         print(f"    {rel}")
     if len(files) > limit:
@@ -1116,7 +1159,7 @@ def rm(
     """
     Tear a worktree down: containers, volumes, directory and (unless --keep-branch) the branch.
 
-    Changed, untracked and ignored files are listed before removal and archived to /tmp first.
+    Modified, untracked and ignored files are listed and archived to a .tar.gz before removal.
     """
     repo = repo_root(c)
     entry = find_worktree(c, branch)
@@ -1140,7 +1183,7 @@ def rm(
         if risk:
             cprint(f"{path} has {risk}.", color="red")
         if sidecars:
-            cprint(f"{path} has {len(sidecars)} sidecar file(s) that would be deleted:", color="red")
+            cprint(f"{path} has {plural(len(sidecars), 'sidecar path')} that would be deleted:", color="red")
             _print_sidecars(sidecars)
         try:
             agreed = confirm(colored(f"Really remove {branch}? [yN] ", "red"), default=False)
@@ -1152,13 +1195,17 @@ def rm(
             cprint(f"Aborted. Use --yes to remove it anyway{hint}.", color="yellow")
             return
 
-    archive: Path | None = None
+    note = ""
     if sidecars:
-        # before compose/volume teardown: once those are gone the data cannot be recovered
-        archive = archive_sidecars(path, sidecars, branch)
-        cprint(f"Archived {len(sidecars)} sidecar file(s) to {archive}:", color="green")
-        _print_sidecars(sidecars)
-    note = f" Sidecar archive: {archive}." if archive else ""
+        # archive before teardown: `compose down -v` may take data with it
+        archive, added, skipped = archive_sidecars(path, sidecars, branch)
+        if added:
+            cprint(f"Archived {plural(len(added), 'sidecar file')} to {archive}:", color="green")
+            _print_sidecars(added)
+            note = f" Sidecar archive: {archive}."
+        if skipped:
+            cprint(f"Could not read {plural(len(skipped), 'file')}, not archived:", color="yellow")
+            _print_sidecars(skipped)
 
     volumes = _volumes_of(c, path)
 

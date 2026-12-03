@@ -189,6 +189,11 @@ def use_non_interactive_input() -> None:
     sys.stdin = NonInteractiveInput()
 
 
+def plural(count: int, word: str, plural_form: str | None = None) -> str:
+    """`plural(1, "file")` -> "1 file", `plural(3, "file")` -> "3 files"."""
+    return f"{count} {word if count == 1 else plural_form or word + 's'}"
+
+
 def confirm(prompt: str, default: bool = False, allowed: set[str] | None = None, strict: bool = False) -> bool:
     """
     Prompt a user to confirm a (dangerous) action.

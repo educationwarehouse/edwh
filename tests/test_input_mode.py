@@ -3,14 +3,17 @@ EDWH_INPUT_MODE: interactive input, unattended defaults, or unattended input rep
 """
 
 import json
+import typing as t
 from pathlib import Path
 
-import ewok
+import fabric
 import pytest
 
+from src.edwh import local_tasks
 from src.edwh import tasks as edwh_tasks
-from src.edwh.cli import program
+from src.edwh.cli import EddieApp, program
 from src.edwh.helpers import (
+    RESULT_FILE_ENV,
     confirm,
     get_input_mode,
     interactive_selected_checkbox_values,
@@ -308,15 +311,35 @@ def test_only_the_setup_task_is_marked(monkeypatch):
     assert kwargs["setup"]["non_interactive"] is True
 
 
-def test_unattended_execute_disables_stdin_for_every_task(monkeypatch):
-    """A sudo/password responder must never write to a stdin Invoke closed at EOF."""
-    monkeypatch.setattr(edwh_tasks, "nobody_can_type_input", lambda: True)
-    monkeypatch.setattr(ewok.App, "execute", lambda _self: None)
-    program.create_config()
-    program.parse_core(["edwh", "worktree.setup"])
-    program.parse_collection()
-    program.parse_tasks()
+class _NoopExecutor(fabric.Executor):
+    def execute(self, *_tasks: t.Any) -> dict[t.Any, t.Any]:
+        return {}
 
-    program.execute()
 
-    assert program.config.run.in_stream is False
+@pytest.mark.parametrize("with_result_file", [False, True])
+def test_unattended_execute_disables_stdin_for_every_task(monkeypatch, tmp_path: Path, with_result_file: bool):
+    """Unattended execute disables stdin forwarding regardless of RESULT_FILE_ENV."""
+    monkeypatch.setenv("EDWH_INPUT_MODE", "defaults")
+    if with_result_file:
+        monkeypatch.setenv(RESULT_FILE_ENV, str(tmp_path / "result.json"))
+    else:
+        monkeypatch.delenv(RESULT_FILE_ENV, raising=False)
+
+    app = EddieApp(
+        "edwh",
+        version="0",
+        core_module=edwh_tasks,
+        extra_modules=(local_tasks,),
+        plugin_entrypoint=None,
+        include_project=False,
+        include_local=False,
+        executor_class=_NoopExecutor,
+    )
+    app.create_config()
+    app.parse_core(["edwh", "worktree.setup"])
+    app.parse_collection()
+    app.parse_tasks()
+
+    app.execute()
+
+    assert app.config.run.in_stream is False

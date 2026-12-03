@@ -147,8 +147,10 @@ def _stdin(replacement: io.StringIO) -> t.Generator[None, None, None]:
 
 
 @pytest.fixture(autouse=True)
-def unattended() -> t.Iterator[None]:
-    """Nobody is at the keyboard for any test in here, `-s` or not."""
+def unattended(monkeypatch: pytest.MonkeyPatch) -> t.Iterator[None]:
+    """Nobody is at the keyboard for any test in here, `-s` or not, whatever input mode the caller set."""
+    monkeypatch.delenv("EDWH_INPUT_MODE", raising=False)
+    monkeypatch.delenv("EDWH_NON_INTERACTIVE", raising=False)
     with _stdin(Unattended()):
         yield
 
