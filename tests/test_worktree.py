@@ -4,14 +4,13 @@ import subprocess
 import tarfile
 import typing as t
 from pathlib import Path
-from types import SimpleNamespace
 
 import invoke
 import pytest
 import yaml
 from ewok import Context
 
-from src.edwh.helpers import viewport
+from src.edwh.helpers import plural, viewport
 from src.edwh.local_tasks import worktree as wt
 from src.edwh.local_tasks.worktree import (
     WorktreeError,
@@ -669,40 +668,38 @@ def test_resolve_seed_rejects_an_unknown_strategy():
 # -- sidecars on removal ------------------------------------------------------------------
 
 
-def _no_volumes(_c, _path):
-    return []
+class _GitOnlyContext(Context):
+    """Runs git commands locally and fails docker commands without touching a daemon."""
+
+    commands: list[str]
+
+    def __init__(self) -> None:
+        invoke.Context.__init__(self, invoke.Config(overrides={"run": {"in_stream": False}}))
+        self._set(commands=[])
+
+    def run(self, command: str, **kwargs: t.Any) -> invoke.Result | None:
+        self.commands.append(command)
+        if "docker" in command:
+            return invoke.Result(exited=1)
+        return invoke.Context.run(self, command, **kwargs)
 
 
-def _failed_compose(_c, _path, *_args):
-    return SimpleNamespace(ok=False, stdout="", stderr="")
-
-
-def _must_not_confirm(*_args, **_kwargs):
-    pytest.fail("--yes must not ask")
-
-
-def _must_not_touch_sidecars(*_args, **_kwargs):
-    pytest.fail("sidecar handling should have been skipped")
-
-
-def test_sidecar_paths_filters_junk_and_escaping_paths():
+def test_sidecar_paths_drops_empty_entries_and_junk_but_keeps_whitespace():
     found = sidecar_paths(
         [
-            "./.env",
-            ".toml",
-            "data/db.sqlite",
+            ".env",
+            "",
+            "data/",
             "note.txt",
             "note.txt",
+            " spaced name ",
             "__pycache__/mod.pyc",
-            ".venv/lib/library.py",
+            ".venv/",
             "dist/app.whl",
-            "../escape",
-            "/etc/passwd",
-            ".git/config",
         ]
     )
 
-    assert found == [".env", ".toml", "data/db.sqlite", "note.txt"]
+    assert found == [" spaced name ", ".env", "data/", "note.txt"]
 
 
 def test_sidecar_files_collects_modified_untracked_and_ignored(repo_with_worktree):
@@ -712,38 +709,47 @@ def test_sidecar_files_collects_modified_untracked_and_ignored(repo_with_worktre
     (linked / ".gitignore").write_text("data/\n")
     (linked / "data").mkdir()
     (linked / "data" / "db.sqlite").write_text("db")
+    (linked / "data" / "dump.sql").write_text("db")
 
-    assert {"README", "note.txt", ".gitignore", "data/db.sqlite"} <= set(sidecar_files(_ctx(), linked))
+    found = sidecar_files(_ctx(), linked)
+    assert {"README", "note.txt", ".gitignore", "data/"} <= set(found)
+    assert "data/db.sqlite" not in found, "an ignored directory is listed once, not file by file"
+
+
+def test_sidecar_files_skips_deleted_files(repo_with_worktree):
+    _, linked, _ = repo_with_worktree
+    (linked / "README").unlink()
+
+    assert "README" not in sidecar_files(_ctx(), linked)
 
 
 def test_rm_lists_sidecars_and_aborts_when_declined(repo_with_worktree, monkeypatch, capsys):
     main, linked, _ = repo_with_worktree
     (linked / "note.txt").write_text("keep me")
     monkeypatch.chdir(main)
-    prompts: list[str] = []
-    monkeypatch.setattr(wt, "confirm", lambda prompt, **_: prompts.append(prompt) or False)
+    monkeypatch.setenv("EDWH_INPUT_MODE", "defaults")
 
     wt.rm(_ctx(), "feature-x")
 
     output = capsys.readouterr().out
     assert linked.exists(), "declining must not remove anything"
-    assert "sidecar file(s)" in output
+    assert "sidecar paths that would be deleted" in output
     assert ".env" in output and "note.txt" in output
-    assert prompts and "feature-x" in prompts[0]
+    assert "Aborted. Use --yes to remove it anyway (sidecars are then archived)." in output
 
 
 def test_rm_with_ignore_sidecar_does_not_promise_an_archive(repo_with_worktree, monkeypatch, capsys):
     main, linked, _ = repo_with_worktree
     (linked / "note.txt").write_text("keep me")
     monkeypatch.chdir(main)
-    monkeypatch.setattr(wt, "confirm", lambda _prompt, **_: False)
+    monkeypatch.setenv("EDWH_INPUT_MODE", "defaults")
 
     wt.rm(_ctx(), "feature-x", ignore_sidecar=True)
 
     output = capsys.readouterr().out
     assert "Aborted. Use --yes to remove it anyway." in output
     assert "sidecars are then archived" not in output
-    assert "sidecar file(s)" not in output
+    assert "sidecar path" not in output
     assert linked.exists()
 
 
@@ -752,13 +758,12 @@ def test_rm_with_yes_archives_sidecars_before_teardown(repo_with_worktree, monke
     (linked / "note.txt").write_text("keep me")
     archives = tmp_path / "archives"
     archives.mkdir()
-    monkeypatch.setattr(wt, "sidecar_archive_dir", lambda: archives)
-    monkeypatch.setattr(wt, "_volumes_of", _no_volumes)
-    monkeypatch.setattr(wt, "compose_result", _failed_compose)
-    monkeypatch.setattr(wt, "confirm", _must_not_confirm)
+    monkeypatch.setenv("EDWH_WORKTREE_ARCHIVE_DIR", str(archives))
     monkeypatch.chdir(main)
+    monkeypatch.delenv("EDWH_INPUT_MODE", raising=False)
+    monkeypatch.delenv("EDWH_NON_INTERACTIVE", raising=False)
 
-    wt.rm(_ctx(), "feature-x", yes=True)
+    wt.rm(_GitOnlyContext(), "feature-x", yes=True)
 
     output = capsys.readouterr().out
     created = list(archives.glob("*.tar.gz"))
@@ -774,26 +779,55 @@ def test_ignore_sidecar_skips_detection_and_archive(repo_with_worktree, monkeypa
     (linked / "note.txt").write_text("keep me")
     archives = tmp_path / "archives"
     archives.mkdir()
-    monkeypatch.setattr(wt, "sidecar_archive_dir", lambda: archives)
-    monkeypatch.setattr(wt, "_volumes_of", _no_volumes)
-    monkeypatch.setattr(wt, "compose_result", _failed_compose)
-
-    monkeypatch.setattr(wt, "sidecar_files", _must_not_touch_sidecars)
-    monkeypatch.setattr(wt, "archive_sidecars", _must_not_touch_sidecars)
+    monkeypatch.setenv("EDWH_WORKTREE_ARCHIVE_DIR", str(archives))
+    ctx = _GitOnlyContext()
     monkeypatch.chdir(main)
 
-    wt.rm(_ctx(), "feature-x", yes=True, ignore_sidecar=True)
+    wt.rm(ctx, "feature-x", yes=True, ignore_sidecar=True)
 
     output = capsys.readouterr().out
+    assert not any("diff --name-only" in cmd or "ls-files --others" in cmd for cmd in ctx.commands)
     assert not list(archives.iterdir())
-    assert "sidecar file(s)" not in output
+    assert "sidecar path" not in output
     assert "Archived" not in output
 
 
 def test_archive_sidecars_fails_closed_when_nothing_exists(tmp_path, monkeypatch):
-    monkeypatch.setattr(wt, "sidecar_archive_dir", lambda: tmp_path)
+    monkeypatch.setenv("EDWH_WORKTREE_ARCHIVE_DIR", str(tmp_path))
 
     with pytest.raises(WorktreeError, match="No sidecar files"):
         archive_sidecars(tmp_path, ["gone.txt"], "feature-x")
 
     assert not list(tmp_path.glob("*.tar.gz"))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_archive_sidecars_skips_unreadable_files_and_expands_directories(tmp_path, monkeypatch):
+    archives = tmp_path / "archives"
+    archives.mkdir()
+    monkeypatch.setenv("EDWH_WORKTREE_ARCHIVE_DIR", str(archives))
+    worktree = tmp_path / "wt"
+    (worktree / "data" / "__pycache__").mkdir(parents=True)
+    (worktree / "data" / "dump.sql").write_text("rows")
+    (worktree / "data" / "__pycache__" / "x.pyc").write_text("junk")
+    locked = worktree / "data" / "pgdata"
+    locked.write_text("secret")
+    locked.chmod(0)
+    (worktree / "note.txt").write_text("keep me")
+
+    try:
+        archive, added, skipped = archive_sidecars(worktree, ["data/", "note.txt"], "feature-x")
+    finally:
+        locked.chmod(0o600)
+
+    assert archive is not None
+    assert sorted(added) == ["data/dump.sql", "note.txt"]
+    assert skipped == ["data/pgdata"]
+    with tarfile.open(archive) as tar:
+        assert sorted(tar.getnames()) == ["data/dump.sql", "note.txt"]
+
+
+def test_plural():
+    assert plural(1, "file") == "1 file"
+    assert plural(0, "file") == "0 files"
+    assert plural(3, "entry", "entries") == "3 entries"

@@ -12,6 +12,7 @@ terminal, or the step pipeline.
 import fnmatch
 import os
 import re
+import tempfile
 import typing as t
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,7 +51,7 @@ COPY_BLOCKLIST = (
     ".fuse_*",
 )
 
-# extra junk that git lists as untracked/ignored but nobody wants to see in a removal prompt
+# Build artifacts and caches excluded from sidecar listings.
 SIDECAR_JUNK = (
     *COPY_BLOCKLIST,
     ".pytest_cache",
@@ -99,6 +100,13 @@ def worktree_root() -> Path:
 
     cache_home = os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")
     return Path(cache_home) / "edwh" / "worktrees"
+
+
+def sidecar_archive_dir() -> Path:
+    """Where `worktree.rm` writes sidecar archives: $EDWH_WORKTREE_ARCHIVE_DIR, else the system temp dir."""
+    if override := os.environ.get("EDWH_WORKTREE_ARCHIVE_DIR"):
+        return Path(override).expanduser()
+    return Path(tempfile.gettempdir())
 
 
 @dataclass
@@ -413,27 +421,17 @@ def suggest_copy_entries(gitignore: str, root: Path) -> list[str]:
     return suggestions
 
 
+def is_sidecar_junk(rel: str) -> bool:
+    """True if a relative path, or any of its segments, matches `SIDECAR_JUNK`."""
+    parts = rel.rstrip("/").split("/")
+    return any(fnmatch.fnmatch(part, pattern) for part in [rel, *parts] for pattern in SIDECAR_JUNK)
+
+
 def sidecar_paths(paths: t.Iterable[str]) -> list[str]:
     """
-    Normalise paths that a worktree removal would destroy, dropping obvious build junk.
+    Deduplicate and sort paths from git's NUL-separated output, dropping empty entries and junk.
 
-    Git reports paths relative to the worktree root; anything absolute or escaping it is rejected.
-    Both whole paths and individual components are matched, so a `.pyc` inside `__pycache__` and a
-    cache directory itself are treated the same way.
+    Git prints paths relative to the worktree root, so no further normalisation is needed.
+    Paths are not stripped: filenames may start or end with whitespace.
     """
-    kept: set[str] = set()
-    for raw in paths:
-        value = raw.strip().replace("\\", "/")
-        while value.startswith("./"):
-            value = value[2:]
-        parts = value.split("/")
-        if not value or value.startswith("/") or any(part in ("", ".", "..", ".git") for part in parts):
-            continue
-        if any(
-            fnmatch.fnmatch(part, pattern) or fnmatch.fnmatch(value, pattern)
-            for part in parts
-            for pattern in SIDECAR_JUNK
-        ):
-            continue
-        kept.add(value)
-    return sorted(kept)
+    return sorted({path for path in paths if path and not is_sidecar_junk(path)})
