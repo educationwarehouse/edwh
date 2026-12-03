@@ -80,9 +80,8 @@ class EddieApp(ewok.App):
         A task can mark itself as failed without raising by returning a dict with `"ok": False`.
         """
         if tasks.nobody_can_type_input():
-            # Unattended runs have no stdin to mirror into child processes: Invoke closes it at EOF,
-            # after which a sudo/password responder writing to it raises `ValueError` (closed file).
-            # The run config is shared by every task in this invocation, so one setting covers them all.
+            # Prevent Invoke from mirroring a closed stdin into child processes, which causes
+            # sudo/password responders to fail with ValueError on EOF.
             self.config.run.in_stream = False
 
         if not os.environ.get(RESULT_FILE_ENV):
