@@ -2,6 +2,13 @@
 
 <!--next-version-placeholder-->
 
+## v1.26.2 (2026-12-03)
+
+### Fixes
+* **cli:** disable stdin forwarding for unattended tasks
+* **watch-progress:** report output stalls in English
+* **worktree:** archive sidecar data safely before removal
+
 ## v1.26.1 (2026-12-02)
 
 ### Fix
