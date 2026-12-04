@@ -2,6 +2,8 @@
 
 <!--next-version-placeholder-->
 
+## v1.26.3 (2026-12-04)
+
 ## v1.26.2 (2026-12-03)
 
 ### Fixes
