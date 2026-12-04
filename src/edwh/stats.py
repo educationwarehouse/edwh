@@ -1,6 +1,5 @@
 """A scrollable, filterable live view of Docker container statistics."""
 
-import io
 import json
 import os
 import re
@@ -60,7 +59,7 @@ SIZE_MULTIPLIERS = {
 }
 
 
-class TerminalOutput(io.TextIOBase):
+class TerminalOutput:
     """Keep Rich's line breaks aligned while Click reads in raw mode."""
 
     def __init__(self, stream: t.TextIO) -> None:
