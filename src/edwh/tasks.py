@@ -1603,14 +1603,21 @@ def up(
     if quickest:
         ctx.run(f"{DOCKER_COMPOSE} restart {services_ls}")
     else:
-        ctx.run(f"{DOCKER_COMPOSE} stop -t {stop_timeout}  {services_ls}")
-        # note: checking if build is required due to outdated versions seems undoable, docker has no api for it
-        #       so we're just adding --build. There also is no --pull, so you need to run ew build or dc pull manually
+        if not no_build:
+            # Build (including transitive depends_on services) while the old containers keep running,
+            # so a cold-cache build doesn't cause downtime. A failing build raises here, before anything is stopped.
+            # note: checking if build is required due to outdated versions seems undoable, docker has no api for it
+            #       so we always build. There also is no --pull, so you need to run ew build or dc pull manually
+            ctx.run(f"{DOCKER_COMPOSE} build --with-dependencies {services_ls}", pty=True)
 
+        ctx.run(f"{DOCKER_COMPOSE} stop -t {stop_timeout}  {services_ls}")
+
+        # if we built above, never build after stopping (that would mean downtime).
+        # with --no-build, keep compose's default: only build images that don't exist yet.
         ctx.run(
             f"{DOCKER_COMPOSE} up "
             f"{'--renew-anon-volumes' if clean else ''} "
-            f"{'' if no_build else '--build'} "
+            f"{'' if no_build else '--no-build'} "
             f"-d {services_ls}",
             pty=True,
         )
