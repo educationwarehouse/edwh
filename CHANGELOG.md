@@ -2,6 +2,11 @@
 
 <!--next-version-placeholder-->
 
+## v1.26.4 (2026-12-17)
+
+### Fix
+* **up:** build services before stopping containers
+
 ## v1.26.3 (2026-12-04)
 
 ## v1.26.2 (2026-12-03)
