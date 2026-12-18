@@ -56,7 +56,7 @@ dependencies = [
     "uv < 1", # faster pip
     "yayarl < 3", # like yarl (Pathlib style URL builder) but with requests built in
 ]
-version = "1.26.4"
+version = "1.26.5"
 
 [project.optional-dependencies]
 dev = [
