@@ -44,6 +44,24 @@ ew help <namespace> # e.g. `ew help plugin`
 ew help <command> # e.g. `ew help plugin.list` 
 ```
 
+### Generate K3s manifests
+
+`ew generate-k3s` creates a reviewable K3s manifest and report from local Compose files. It requires an explicitly
+selected Kompose 1.39.0 binary and project ID; it does not install tools, build images, start services, or contact a
+cluster. Compose file and profile options are repeatable and kept in the order supplied:
+
+```console
+ew generate-k3s --project-id my-project --kompose ./kompose \
+  --compose-file compose.yaml --compose-file compose.production.yaml \
+  --profile production --output k8s/generated.yaml
+ew generate-k3s --project-id my-project --kompose ./kompose --check
+```
+
+By default, the generated manifest is written to `k8s/edwh-generated.yaml` (with a matching report). Use `--env-file`
+and repeat `--non-secret-variable KEY` only when image interpolation needs explicitly approved non-secret values.
+`--compose-binary` selects a standalone Docker Compose executable when needed. `--check` reports drift without writing;
+it exits with status 1 when changes are needed, while input or generation failures exit with status 2.
+
 ### Health checks
 
 `ew health` keeps Docker Compose as the default for direct Python calls. The CLI automatically selects K3s when it finds

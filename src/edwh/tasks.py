@@ -58,6 +58,13 @@ from .health import (
     find_containers_ids,
     get_healths,
 )
+from .k3s_manifest_generation import (
+    DEFAULT_OUTPUT as DEFAULT_K3S_OUTPUT,
+    DockerComposeResolver,
+    GenerationError,
+    KomposeAdapter,
+    generate_k3s as generate_k3s_manifest,
+)
 
 # noinspection PyUnresolvedReferences
 # ^ keep imports for backwards compatibility (e.g. `from edwh.tasks import executes_correctly`)
@@ -1751,6 +1758,78 @@ def health(
 
     # return amount of sick containers:
     return sum(not _.ok for _ in healths)
+
+
+@task(
+    name="generate-k3s",
+    iterable=("compose_file", "profile", "non_secret_variable"),
+    help={
+        "project_id": "Explicit K3s health project label.",
+        "kompose": "Path to a verified local Kompose 1.39.0 binary.",
+        "compose_file": "Compose file to include, in precedence order; may be repeated.",
+        "profile": "Compose profile to enable; may be repeated.",
+        "env_file": "Explicit project-local env file for approved image interpolation.",
+        "non_secret_variable": "Image variable approved for interpolation; may be repeated.",
+        "compose_binary": "Path to a standalone Docker Compose binary.",
+        "output": "Project-local manifest path.",
+        "check": "Check for drift without publishing files.",
+    },
+)
+def generate_k3s(
+    _: Context,
+    project_id: str | None = None,
+    kompose: str | None = None,
+    compose_file: t.Collection[str] | None = None,
+    profile: t.Collection[str] | None = None,
+    env_file: str | None = None,
+    non_secret_variable: t.Collection[str] | None = None,
+    compose_binary: str | None = None,
+    output: str | None = None,
+    check: bool = False,
+) -> dict[str, t.Any]:
+    """Generate project-local K3s manifests from Compose inputs."""
+    try:
+        if not project_id or not kompose:
+            raise GenerationError("Both --project-id and --kompose are required.")
+
+        resolver = DockerComposeResolver(standalone=compose_binary) if compose_binary is not None else None
+        result = generate_k3s_manifest(
+            Path.cwd(),
+            project_id=project_id,
+            converter=KomposeAdapter(kompose),
+            compose_files=list(compose_file or ()),
+            profiles=list(profile or ()),
+            env_file=env_file,
+            non_secret_variables=list(non_secret_variable or ()),
+            output=DEFAULT_K3S_OUTPUT if output is None else output,
+            check=check,
+            resolver=resolver,
+        )
+    except GenerationError as error:
+        write_task_result(
+            "generate-k3s",
+            ok=False,
+            result={"changed": False, "written": False},
+            error=error,
+        )
+        raise invoke.Exit(message=str(error), code=2) from None
+
+    details = {
+        "changed": result.changed,
+        "written": result.written,
+        "services": list(result.services),
+        "inactive_services": list(result.inactive_services),
+        "output": str(result.output),
+        "report": str(result.report),
+    }
+
+    if check and result.changed:
+        print("K3s manifest drift detected.")
+        write_task_result("generate-k3s", ok=False, result=details)
+        raise invoke.Exit(code=1)
+
+    print("K3s manifests written." if result.written else "K3s manifests are current.")
+    return details
 
 
 class DockerProject(t.TypedDict):
