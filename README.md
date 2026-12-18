@@ -44,6 +44,39 @@ ew help <namespace> # e.g. `ew help plugin`
 ew help <command> # e.g. `ew help plugin.list` 
 ```
 
+### Health checks
+
+`ew health` keeps Docker Compose as the default for direct Python calls. The CLI automatically selects K3s when it finds
+a Kubernetes resource in a project-root YAML file or beneath `k8s/`; otherwise it uses the existing Compose health check.
+Choose a CLI backend explicitly with the exact spellings `-docker` or `-k3s`.
+
+```console
+ew health -docker --service web
+ew health -k3s --service web --wait --quiet
+ew health --all --verbose
+```
+
+K3s requires the optional client dependency (`pip install 'edwh[k3s]'`) and a project-local `.toml`.
+
+```toml
+[k3s]
+context = "production"
+namespace = "my-app"
+selector = "app.kubernetes.io/part-of=my-app"
+wait_timeout = 120 # optional; seconds, defaults to 120
+
+[services]
+health = ["api", "worker"] # optional; defaults to all Deployments matching the selector
+```
+
+The configured context is loaded from `$KUBECONFIG`, or `~/.kube/config` when unset. The K3s route is read-only and
+scoped to the configured namespace and label selector. It checks matching Deployments and reads their ReplicaSets and
+Pods to assess rollout and readiness; it does not inspect unrelated namespace resources.
+
+For K3s, exit code `0` means all selected services are ready, `1` means a rollout failed or a service is not ready,
+`2` means `--wait` timed out, and `3` means configuration, kubeconfig, or Kubernetes API setup/request failed.
+On Compose, a completed snapshot exits with code `0` and reports the unhealthy container count as its task result.
+
 ## Sudo authentication
 
 `edwh sudo` verifies your sudo password and safely stores it temporarily so commands that require sudo can run without

@@ -7,10 +7,21 @@ from importlib import import_module
 from pathlib import Path
 
 import ewok
+from invoke import Argument, ParseError
 
 from . import local_tasks, tasks
 from .__about__ import __version__
 from .helpers import RESULT_FILE_ENV, TaskAborted, get_input_mode, write_task_result
+
+
+class _ExactHealthFlag(str):
+    """Keep the legacy exact one-dash health flags intact during Invoke parsing."""
+
+    def startswith(self, prefix: str | tuple[str, ...], *args: t.Any) -> bool:
+        # Invoke otherwise treats e.g. "-docker" as a bundle of short flags.
+        if prefix == "--":
+            return True
+        return super().startswith(prefix, *args)
 
 
 # https://docs.pyinvoke.org/en/stable/concepts/library.html
@@ -114,7 +125,11 @@ class EddieApp(ewok.App):
 
     def parse_tasks(self) -> None:
         """Mark `setup` as non-interactive when an unattended input mode is active."""
+        self.core.unparsed = [
+            _ExactHealthFlag(token) if token in {"-docker", "-k3s"} else token for token in self.core.unparsed
+        ]
         super().parse_tasks()
+        self._apply_health_backends()
         if get_input_mode() == "interactive":
             return
 
@@ -123,6 +138,56 @@ class EddieApp(ewok.App):
             if self.collection[context.name] is tasks.setup:
                 # Ewok forwards the parsed arguments to plugin setup hooks, including their input policy.
                 context.args["non-interactive"].value = True
+
+    def _make_parser(self) -> t.Any:
+        """Register parser-only, exact backend spellings for health."""
+        parser = super()._make_parser()
+        for context in parser.contexts.values():
+            if not self._is_health_context(context.name):
+                continue
+
+            backend = context.args["backend"]
+            for flag, argument in list(context.flags.items()):
+                if argument is backend:
+                    context.flags.pop(flag)
+
+            context.flags["-docker"] = Argument(names=("-docker",), kind=bool, default=False)
+            context.flags["-k3s"] = Argument(names=("-k3s",), kind=bool, default=False)
+            context.args["backend"].default = "auto"
+        return parser
+
+    def _is_health_context(self, name: str | None) -> bool:
+        return bool(name and name in self.collection and self.collection[name] is tasks.health)
+
+    def _apply_health_backends(self) -> None:
+        health_contexts = [context for context in self.tasks if self._is_health_context(context.name)]
+        choices = {
+            backend
+            for context in health_contexts
+            for backend, flag in (
+                ("docker", "-docker"),
+                ("k3s", "-k3s"),
+            )
+            if context.flags[flag].value
+        }
+        if len(choices) > 1:
+            raise ParseError("Choose only one health backend: -docker or -k3s.")
+
+        for context in health_contexts:
+            use_docker = context.flags["-docker"].value
+            use_k3s = context.flags["-k3s"].value
+            context.args["backend"].value = "docker" if use_docker else "k3s" if use_k3s else "auto"
+
+            context.flags.pop("-docker")
+            context.flags.pop("-k3s")
+
+        # The parser contexts are also the templates used to render task help.
+        # Keep these CLI-only spellings out of the generated Options table.
+        if self.parser is not None:
+            for context in self.parser.contexts.values():
+                if self._is_health_context(context.name):
+                    context.flags.pop("-docker", None)
+                    context.flags.pop("-k3s", None)
 
     def run_fmt(self, argv: list[str] | None = None, exit: bool = True):  # noqa: A002
         """

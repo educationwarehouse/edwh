@@ -42,6 +42,7 @@ from termcolor._types import Color
 from typing_extensions import Never
 
 from .__about__ import __version__ as edwh_version
+from .backend import Backend, ManifestDetectionError, selected_backend
 from .constants import (
     DEFAULT_DOTENV_PATH,
     DEFAULT_TOML_NAME,
@@ -1677,6 +1678,7 @@ def wait_until_healthy(ctx: Context, services: t.Iterable[str] = (), quiet: bool
     flags={
         "show_all": ("all", "a"),
     },
+    help={"backend": "health backend: auto, docker, or k3s"},
     iterable=("service",),
 )
 def health(
@@ -1686,11 +1688,15 @@ def health(
     show_all: bool = False,
     quiet: bool = False,
     verbose: bool = False,
+    backend: Backend | t.Literal["auto"] = "docker",
 ) -> int:
     """
-    Show health status for docker containers
+    Show health status for Docker Compose or K3s resources.
 
     Args:
+        `-docker`: explicitly use the existing Docker Compose health route.
+        `-k3s`: select the K3s health route.
+        backend: CLI-selected backend; Python callers default to Docker Compose.
         ctx: invoke context
         service: which services to show logs for.
             If you have a 'health' section in your .toml, those services will be used by default.
@@ -1704,6 +1710,24 @@ def health(
         Number of unhealthy services (0 is good, just like bash exit codes).
             Should always be 0 if you use --wait
     """
+    try:
+        if backend not in {"auto", "docker", "k3s"}:
+            raise invoke.Exit(message=f"Unknown health backend: {backend}", code=2)
+        backend = selected_backend(None if backend == "auto" else backend)
+    except ManifestDetectionError as error:
+        raise invoke.Exit(message=f"Could not auto-detect the health backend: {error}", code=1) from error
+
+    if backend == "k3s":
+        from .k3s_health import run_k3s_health
+
+        return run_k3s_health(
+            service=service,
+            wait=wait,
+            show_all=show_all,
+            quiet=quiet,
+            verbose=verbose,
+        )
+
     config = TomlConfig.load()
     # test for --service arguments, if none given: use defaults
     if show_all:

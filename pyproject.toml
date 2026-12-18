@@ -69,6 +69,10 @@ dev = [
     "vommit >= 0.2.0, < 1", # so `edwh lint` can resolve it
 ]
 
+k3s = [
+    "kubernetes >= 37, < 38",
+]
+
 test = [
     "pytest",
     "pytest-cov",
