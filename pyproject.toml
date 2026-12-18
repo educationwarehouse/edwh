@@ -2,9 +2,6 @@
 requires = ["uv_build>=0.12.4,<0.13"]
 build-backend = "uv_build"
 
-[tool.setuptools.package-data]
-"edwh" = ["py.typed"]
-
 [project]
 name = "edwh"
 description = 'Education Warehouse maintenance tools'
@@ -63,7 +60,6 @@ version = "1.26.4"
 
 [project.optional-dependencies]
 dev = [
-    "hatch",
     "pytest",
     "pytest-cov",
     "types-requests",
@@ -207,11 +203,6 @@ feat = "minor"
 fix = "patch"
 perf = "patch"
 
-[tool.black]
-target-version = ["py312"]
-line-length = 120
-skip-string-normalization = false
-
 [tool.ruff]
 target-version = "py312"
 line-length = 120
@@ -266,9 +257,6 @@ unfixable = []
 [tool.ruff.lint.isort]
 known-first-party = ["edwh"]
 
-[tool.isort]
-profile = "black"
-
 [tool.ruff.lint.per-file-ignores]
 # Tests can use magic values, assertions, and relative imports
 "tests/**/*" = ["PLR2004", "S101", "TID252"]
@@ -305,40 +293,3 @@ exclude_lines = [
     "if __name__ == .__main__.:",
     "if TYPE_CHECKING:",
 ]
-
-[tool.mypy]
-strict = true
-
-[[tool.mypy.overrides]]
-module = "yaml"
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "tasks"
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "fabric"
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "fabric.connection"
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "fabric.main"
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "ansi.color.fx"
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "diceware"
-ignore_missing_imports = true
-
-[tool.su6]
-directory = "src"
-include = []
-exclude = []
-stop-after-first-failure = true
