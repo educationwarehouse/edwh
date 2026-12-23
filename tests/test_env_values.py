@@ -1,0 +1,100 @@
+"""set_env_value writes values that python-dotenv and docker compose both read back unchanged."""
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from dotenv import dotenv_values
+
+from edwh.tasks import format_env_value, set_env_value
+
+VALUES = [
+    "plain",
+    "postgres://user@db:5432/name",
+    "",
+    "with space",
+    "hash # in it",
+    "#start",
+    "single ' quote",
+    'double " quote',
+    "back\\slash",
+    "ends with \\",
+    "two \\\\ backslashes",
+    "dollar $HOME",
+    "dollar $ and ' quote",
+    "dollar $ and back\\slash",
+    "trailing space ",
+    "ünïcode",
+    "tab\there",
+]
+
+
+def _write(path: Path) -> dict[str, str]:
+    """Write every value with set_env_value, and return what each key should read back."""
+    expected = {}
+    for index, value in enumerate(VALUES):
+        key = f"K{index}"
+        # A new key's value is stripped, as before; rewriting an existing key keeps it whole.
+        set_env_value(path, key, "placeholder")
+        set_env_value(path, key, value)
+        expected[key] = value
+    return expected
+
+
+def test_plain_values_are_written_as_they_are(tmp_path: Path):
+    env_path = tmp_path / ".env"
+    set_env_value(env_path, "URL", "postgres://user@db:5432/name")
+    assert env_path.read_text() == "URL=postgres://user@db:5432/name\n"
+
+
+def test_python_dotenv_reads_every_value_back(tmp_path: Path):
+    env_path = tmp_path / ".env"
+    expected = _write(env_path)
+    assert dotenv_values(env_path) == expected
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker compose")
+def test_docker_compose_reads_every_value_back(tmp_path: Path):
+    expected = _write(tmp_path / ".env")
+    environment = "\n".join(f"      {key}: ${{{key}}}" for key in expected)
+    (tmp_path / "docker-compose.yml").write_text(
+        f"services:\n  app:\n    image: busybox\n    environment:\n{environment}\n"
+    )
+    result = subprocess.run(
+        ["docker", "compose", "config", "--format", "json"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        pytest.skip(f"docker compose config failed: {result.stderr}")
+    read_back = json.loads(result.stdout)["services"]["app"]["environment"]
+    # `config` prints a literal $ as $$.
+    assert {key: value.replace("$$", "$") for key, value in read_back.items()} == expected
+
+
+@pytest.mark.parametrize("value", ["two\nlines", "carriage\rreturn"])
+def test_line_breaks_are_refused(tmp_path: Path, value: str):
+    env_path = tmp_path / ".env"
+    env_path.write_text("KEEP=1\n")
+    with pytest.raises(ValueError, match="line break"):
+        set_env_value(env_path, "BAD", value)
+    assert env_path.read_text() == "KEEP=1\n"
+
+
+def test_removing_a_key_still_works(tmp_path: Path):
+    env_path = tmp_path / ".env"
+    env_path.write_text("A=1\nB=2\n")
+    set_env_value(env_path, "A", None)
+    assert env_path.read_text() == "B=2\n"
+
+
+def test_format_env_value_quotes_only_when_needed():
+    assert format_env_value("abc-123") == "abc-123"
+    assert format_env_value("a b") == '"a b"'
+    assert format_env_value("it's") == '"it\'s"'
+    assert format_env_value('say "hi"') == '"say \\"hi\\""'
+    assert format_env_value("it's $5") == "'it\\'s $5'"

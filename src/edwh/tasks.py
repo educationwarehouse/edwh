@@ -728,6 +728,34 @@ def get_env_value(key: str, default: str | type[Exception] = KeyError) -> str:
     return default
 
 
+# Values made of these characters are written as they are, so .env files that only hold such
+# values don't change.
+_BARE_ENV_VALUE = re.compile(r"[A-Za-z0-9_./:@+,%=~^-]*")
+
+
+def format_env_value(value: str) -> str:
+    """
+    Quote a value for a .env file, when it needs quotes.
+
+    Plain values are written as they are. Others get double quotes, escaping backslashes and double
+    quotes; a value with a `$` gets single quotes instead, escaping single quotes, because in double
+    quotes docker compose would fill in `$NAME` as a variable. python-dotenv and docker compose then
+    both read the value back unchanged, except rare values with a `$`: `${...}` (python-dotenv fills
+    in the variable) or a backslash before a backslash, a quote or the end.
+
+    Raises:
+        ValueError: for a value with a line break, which would split the line.
+    """
+    if any(char in value for char in "\r\n"):
+        raise ValueError("A .env value can't contain a line break")
+    elif _BARE_ENV_VALUE.fullmatch(value):
+        return value
+    elif "$" in value:
+        return "'" + value.replace("'", "\\'") + "'"
+    else:
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def set_env_value(path: Path, target: str, value: str | None) -> None:
     """
     Update/set environment variables in the .env file, keeping comments intact.
@@ -739,6 +767,10 @@ def set_env_value(path: Path, target: str, value: str | None) -> None:
         target: key to write, probably best to use UPPERCASE
         value: string value to write (or anything that converts to a string using str()).
                If None, the key will be removed from the file (if present) and not added.
+               Values are quoted where needed, see `format_env_value`.
+
+    Raises:
+        ValueError: for a value a .env file can't hold, see `format_env_value`.
     """
     path.touch(exist_ok=True)
 
@@ -768,14 +800,14 @@ def set_env_value(path: Path, target: str, value: str | None) -> None:
                 geschreven = True
                 continue
             # add the new tuple to the lines
-            outlines.append(f"{key}={value}")
+            outlines.append(f"{key}={format_env_value(str(value))}")
             geschreven = True
         else:
             # or leave it as it is
             outlines.append(line)
 
     if not geschreven and value is not None:
-        outlines.append(f"{target.strip().upper()}={value.strip()}")
+        outlines.append(f"{target.strip().upper()}={format_env_value(str(value).strip())}")
 
     with path.open(mode="w") as env_file:
         env_file.write("\n".join(outlines))
