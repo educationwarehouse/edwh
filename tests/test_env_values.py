@@ -85,6 +85,15 @@ def test_line_breaks_are_refused(tmp_path: Path, value: str):
     assert env_path.read_text() == "KEEP=1\n"
 
 
+@pytest.mark.parametrize("value", ["a ${HOME} b", "${", "$5 two \\\\ backslashes", "$5 \\' quote", "$5 ends with \\"])
+def test_values_that_would_read_back_differently_are_refused(tmp_path: Path, value: str):
+    env_path = tmp_path / ".env"
+    env_path.write_text("KEEP=1\n")
+    with pytest.raises(ValueError, match=r"A \.env value"):
+        set_env_value(env_path, "BAD", value)
+    assert env_path.read_text() == "KEEP=1\n"
+
+
 def test_removing_a_key_still_works(tmp_path: Path):
     env_path = tmp_path / ".env"
     env_path.write_text("A=1\nB=2\n")

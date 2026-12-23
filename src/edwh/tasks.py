@@ -731,6 +731,7 @@ def get_env_value(key: str, default: str | type[Exception] = KeyError) -> str:
 # Values made of these characters are written as they are, so .env files that only hold such
 # values don't change.
 _BARE_ENV_VALUE = re.compile(r"[A-Za-z0-9_./:@+,%=~^-]*")
+_AMBIGUOUS_BACKSLASH = re.compile(r"\\(?:[\\']|$)")
 
 
 def format_env_value(value: str) -> str:
@@ -740,14 +741,19 @@ def format_env_value(value: str) -> str:
     Plain values are written as they are. Others get double quotes, escaping backslashes and double
     quotes; a value with a `$` gets single quotes instead, escaping single quotes, because in double
     quotes docker compose would fill in `$NAME` as a variable. python-dotenv and docker compose then
-    both read the value back unchanged, except rare values with a `$`: `${...}` (python-dotenv fills
-    in the variable) or a backslash before a backslash, a quote or the end.
+    both read the value back unchanged.
 
     Raises:
-        ValueError: for a value with a line break, which would split the line.
+        ValueError: for a value they can't both read back: one with a line break, with `${` (python-dotenv
+            always fills in the variable), or with a `$` and a backslash before a backslash, a single
+            quote or the end (they disagree about that backslash in single quotes).
     """
     if any(char in value for char in "\r\n"):
         raise ValueError("A .env value can't contain a line break")
+    elif "${" in value:
+        raise ValueError("A .env value can't contain ${: it would be filled in as a variable")
+    elif "$" in value and _AMBIGUOUS_BACKSLASH.search(value):
+        raise ValueError("A .env value with a $ can't have a backslash before a backslash, a ' or the end")
     elif _BARE_ENV_VALUE.fullmatch(value):
         return value
     elif "$" in value:
