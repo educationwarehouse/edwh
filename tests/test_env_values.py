@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from dotenv import dotenv_values
 
+from edwh import tasks
 from edwh.tasks import format_env_value, set_env_value
 
 VALUES = [
@@ -92,6 +93,44 @@ def test_values_that_would_read_back_differently_are_refused(tmp_path: Path, val
     with pytest.raises(ValueError, match=r"A \.env value"):
         set_env_value(env_path, "BAD", value)
     assert env_path.read_text() == "KEEP=1\n"
+
+
+@pytest.mark.parametrize("value", ["nul \0 byte", "lone \ud800 surrogate"])
+def test_values_no_file_can_hold_leave_the_file_alone(tmp_path: Path, value: str):
+    env_path = tmp_path / ".env"
+    env_path.write_text("KEEP=1\n")
+    with pytest.raises(ValueError, match="null byte or a lone surrogate"):
+        set_env_value(env_path, "BAD", value)
+    assert env_path.read_text() == "KEEP=1\n"
+
+
+def test_a_failed_write_puts_the_old_content_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_path = tmp_path / ".env"
+    env_path.write_text("KEEP=1\n")
+    write_all = tasks._write_all
+
+    def full_disk(file, content):
+        write_all(file, content[:9])
+        monkeypatch.setattr(tasks, "_write_all", write_all)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(tasks, "_write_all", full_disk)
+    with pytest.raises(OSError, match="No space"):
+        set_env_value(env_path, "NEW", "value")
+    assert env_path.read_text() == "KEEP=1\n"
+
+
+def test_other_lines_are_kept_as_they_are(tmp_path: Path):
+    env_path = tmp_path / ".env"
+    pem = 'PEM="-----BEGIN KEY-----\n  a=b\n\nTARGET=no\n-----END KEY-----"\n'
+    env_path.write_text(f"# comment\nBARE\n\n{pem}export TARGET=old\nnot a setting\nLAST=1")
+    env_path.chmod(0o640)
+    inode = env_path.stat().st_ino
+    set_env_value(env_path, "TARGET", "new value")
+    set_env_value(env_path, "ADDED", "x")
+    expected = f'# comment\nBARE\n\n{pem}export TARGET="new value"\nnot a setting\nLAST=1\nADDED=x\n'
+    assert env_path.read_text() == expected
+    assert (env_path.stat().st_ino, env_path.stat().st_mode & 0o777) == (inode, 0o640)
 
 
 def test_removing_a_key_still_works(tmp_path: Path):
