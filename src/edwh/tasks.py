@@ -32,6 +32,7 @@ import tabulate
 import tomlkit  # has more features than tomllib
 import yaml
 from dotenv import dotenv_values
+from dotenv.parser import parse_stream
 from ewok import Context, Task, format_frame, task
 from invoke import Promise, Runner
 from packaging.version import parse as parse_version
@@ -728,6 +729,66 @@ def get_env_value(key: str, default: str | type[Exception] = KeyError) -> str:
     return default
 
 
+# Values made of these characters are written as they are, so .env files that only hold such
+# values don't change.
+_BARE_ENV_VALUE = re.compile(r"[A-Za-z0-9_./:@+,%=~^-]*")
+_AMBIGUOUS_BACKSLASH = re.compile(r"\\(?:[\\']|$)")
+
+
+def format_env_value(value: str) -> str:
+    """
+    Quote a value for a .env file, when it needs quotes.
+
+    Plain values are written as they are. Others get double quotes, escaping backslashes and double
+    quotes; a value with a `$` gets single quotes instead, escaping single quotes, because in double
+    quotes docker compose would fill in `$NAME` as a variable. python-dotenv and docker compose then
+    both read the value back unchanged.
+
+    Raises:
+        ValueError: for a value they can't both read back: one with a line break, a null byte or a
+            character UTF-8 can't hold, with `${` (python-dotenv
+            always fills in the variable), or with a `$` and a backslash before a backslash, a single
+            quote or the end (they disagree about that backslash in single quotes).
+    """
+    if any(char in value for char in "\r\n"):
+        raise ValueError("A .env value can't contain a line break")
+    elif "\0" in value or any("\ud800" <= char <= "\udfff" for char in value):
+        # The value itself stays out of the message: it may be a secret.
+        raise ValueError("A .env value can't contain a null byte or a lone surrogate")
+    elif "${" in value:
+        raise ValueError("A .env value can't contain ${: it would be filled in as a variable")
+    elif "$" in value and _AMBIGUOUS_BACKSLASH.search(value):
+        raise ValueError("A .env value with a $ can't have a backslash before a backslash, a ' or the end")
+    elif _BARE_ENV_VALUE.fullmatch(value):
+        return value
+    elif "$" in value:
+        return "'" + value.replace("'", "\\'") + "'"
+    else:
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _overwrite(path: Path, before: bytes, after: bytes) -> None:
+    """
+    Replace a file's content, and put the old content back if that fails, for example on a full disk.
+
+    The file itself stays the same one, so its mode, owner and any bind mount of it are kept.
+    """
+    with path.open("r+b", buffering=0) as file:
+        try:
+            _write_all(file, after)
+        except OSError:
+            _write_all(file, before)
+            raise
+
+
+def _write_all(file: t.BinaryIO, content: bytes) -> None:
+    file.seek(0)
+    remaining = memoryview(content)
+    while remaining:
+        remaining = remaining[file.write(remaining) :]
+    file.truncate()
+
+
 def set_env_value(path: Path, target: str, value: str | None) -> None:
     """
     Update/set environment variables in the .env file, keeping comments intact.
@@ -739,48 +800,37 @@ def set_env_value(path: Path, target: str, value: str | None) -> None:
         target: key to write, probably best to use UPPERCASE
         value: string value to write (or anything that converts to a string using str()).
                If None, the key will be removed from the file (if present) and not added.
+               Values are quoted where needed, see `format_env_value`.
+
+    Raises:
+        ValueError: for a value a .env file can't hold, see `format_env_value`.
     """
+    target = target.strip()
+    new_line = None if value is None else format_env_value(str(value))
+
     path.touch(exist_ok=True)
+    before = path.read_bytes()
 
-    with path.open(mode="r") as env_file:
-        # open the .env file and read every line in the inlines
-        inlines = env_file.read().split("\n")
-
-    outlines = []  # lines for output
-    geschreven = False
-    for line in inlines:
-        if line.strip().startswith("#"):
-            # ignore comments
-            outlines.append(line)
+    outlines = []  # settings for output, with the comments and blank lines around them
+    written = False
+    # python-dotenv's parser, because a quoted value can take several lines
+    for binding in parse_stream(io.StringIO(before.decode())):
+        original = binding.original.string
+        if binding.error or binding.key != target:
+            outlines.append(original)
             continue
-        # remove redundant whitespace
-        line = line.strip()
-        if not line:
-            # remove empty lines
-            continue
-        # convert to tuples
-        key, _oldvalue = line.split("=", 1)
-        # clean the key and value
-        key = key.strip()
-        if key == target:
-            if value is None:
-                # Remove this key by not adding it to outlines
-                geschreven = True
-                continue
-            # add the new tuple to the lines
-            outlines.append(f"{key}={value}")
-            geschreven = True
-        else:
-            # or leave it as it is
-            outlines.append(line)
+        # what stands before the key, such as blank lines or `export`
+        prefix = t.cast(re.Match[str], re.match(r"\s*(?:export\s+)?", original))[0]
+        if new_line is not None:
+            outlines.append(f"{prefix}{target}={new_line}\n")
+        written = True
 
-    if not geschreven and value is not None:
-        outlines.append(f"{target.strip().upper()}={value.strip()}")
+    content = "".join(outlines)
+    if not written and value is not None:
+        separator = "\n" if content and not content.endswith("\n") else ""
+        content += f"{separator}{target.upper()}={format_env_value(str(value).strip())}\n"
 
-    with path.open(mode="w") as env_file:
-        env_file.write("\n".join(outlines))
-        env_file.write("\n")
-
+    _overwrite(path, before, content.encode())
     invalidate_dotenv_cache(path)
 
 
