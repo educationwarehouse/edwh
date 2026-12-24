@@ -2851,20 +2851,23 @@ def find_ty() -> str:
 def enabled_lint_tools() -> dict[str, bool]:
     """Return the enabled lint tools for the current project.
 
-    Projects can opt out of either tool independently in `pyproject.toml`:
+    Projects can opt out of `ruff` and `ty`, and opt in to `format`, independently in `pyproject.toml`:
 
         [tool.edwh.lint]
         ruff = false
         ty = false
+        format = true
     """
+    defaults = {"ruff": True, "format": False, "ty": True}
+
     pyproject = Path("pyproject.toml")
     if not pyproject.exists():
-        return {"ruff": True, "ty": True}
+        return defaults
 
     config = tomllib.loads(pyproject.read_text())
     lint_config = config.get("tool", {}).get("edwh", {}).get("lint", {})
 
-    return {tool: lint_config.get(tool, True) is not False for tool in ("ruff", "ty")}
+    return {tool: bool(lint_config.get(tool, default)) for tool, default in defaults.items()}
 
 
 type OutputMode = t.Literal["ci", "cli", "json"]
@@ -2901,6 +2904,27 @@ def _print_lint_status(tool: str, ok: bool, output: OutputMode) -> None:
     else:
         color: Color = "green" if ok else "red"
         cprint(f"⬤ {tool}", color=color)
+
+
+def print_status_group(name: str, steps: dict[str, bool], mode: OutputMode = "cli") -> None:
+    """
+    Print one status line for a group of steps, marking the steps that failed.
+
+    Project hooks can use this to add their own groups to `edwh lint` and `edwh fmt`.
+    """
+    if mode == "json" or not steps:
+        return
+
+    success = all(steps.values())
+    labels = " · ".join(step if ok else colored(f"{step} ✗", "red") for step, ok in steps.items())
+
+    # padded so that the groups of `edwh` and project hooks (such as "frontend") align
+    if mode == "ci":
+        status = f"{'✅' if success else '❌'} {name:<8}"
+    else:
+        status = colored(f"⬤ {name:<8}", "green" if success else "red")
+
+    print(f"{status}  {labels}")
 
 
 def run_command_with_output(
@@ -2944,7 +2968,8 @@ def lint(
     Lint code with `ruff` and `ty`.
 
     Disable either tool for a project with `[tool.edwh.lint]` in
-    `pyproject.toml`. Both are enabled by default.
+    `pyproject.toml`. Both are enabled by default. Set `format = true`
+    there to also check import order and formatting.
 
     Args:
         ctx: invoke context
@@ -2961,6 +2986,7 @@ def lint(
 
     enabled_tools = enabled_lint_tools()
     results: dict[str, bool] = {}
+    steps: dict[str, bool] = {}
 
     if enabled_tools["ruff"]:
         ruff = find_ruff()
@@ -2970,16 +2996,25 @@ def lint(
         if fix:
             command.append("--fix")
 
-        results["linting (ruff)"] = run_command_with_output(ctx, shlex.join(command), mode=output, tool="ruff")
+        results["linting (ruff)"] = steps["lint"] = run_command_with_output(ctx, shlex.join(command), mode=output)
+
+    if enabled_tools["format"]:
+        ruff = find_ruff()
+        imports_ok = run_command_with_output(
+            ctx, shlex.join([ruff, "check", directory, "--quiet", "--select", "I"]), mode=output
+        )
+        format_ok = run_command_with_output(
+            ctx, shlex.join([ruff, "format", directory, "--check", "--quiet"]), mode=output
+        )
+        results["formatting (ruff)"] = steps["format"] = imports_ok and format_ok
 
     if enabled_tools["ty"]:
         ty = find_ty()
-        results["type checking (ty)"] = run_command_with_output(
-            ctx,
-            shlex.join([ty, "check", directory]),
-            mode=output,
-            tool="ty",
+        results["type checking (ty)"] = steps["types"] = run_command_with_output(
+            ctx, shlex.join([ty, "check", directory]), mode=output
         )
+
+    print_status_group("python", steps, output)
 
     return {"mode": output, "results": results}
 
@@ -3009,40 +3044,27 @@ def fmt(
 
     ruff = find_ruff()
 
-    color: Color
+    steps: dict[str, bool] = {}
 
     if isort:
-        color = "green" if run_pty_ok(ctx, ruff, f"check --select I --fix {target} --quiet") else "red"
-        cprint("⬤ isort", color=color)
+        steps["imports sorted"] = run_pty_ok(ctx, ruff, f"check --select I --fix {target} --quiet")
+
+    if ioptimize:
+        # autofix F401 = unused-import
+        steps["unused imports removed"] = run_pty_ok(ctx, ruff, f"check --select F401 {target} --fix --quiet")
 
     if reformat:
         # note: ruff format --quiet also hides what's wrong, so instead pipe stdout to dev null and only show stderr:
-        color = "green" if run_pty_ok(ctx, ruff, f"format {target} > /dev/null") else "red"
-        cprint("⬤ reformat", color=color)
+        steps["formatted"] = run_pty_ok(ctx, ruff, f"format {target} > /dev/null")
 
-    if not quiet and not ioptimize:
-        # print out unused imports:
-        try:
-            # grep remove the --fix suggestion since we have other cli args;
-            # grep piping removes the nice coloring unless we force it;
-            # pipefall would forward ruff's exit code but if grep has no output, it exits with 1.
-            # so we do this fuckery:
-            ctx.run(
-                f"""
-                    ruff_output=$(FORCE_COLOR=1 {ruff} check --select F401 {target})
-                    ruff_exit=$?
-                    echo "$ruff_output" | grep -v -E '(`--fix`|^All checks passed!$)' || true
-                    exit $ruff_exit
-                """,
-                pty=True,
-            )
-        except invoke.exceptions.UnexpectedExit:
-            cprint(
-                "Hint: unused imports can be removed with --ioptimize; this check can be skipped with --quiet",
-                "blue",
-            )
+    print_status_group("python", steps)
 
-    elif ioptimize:
-        # else, autofix F401 = unused-import
-        color = "green" if run_pty_ok(ctx, ruff, f"check --select F401 {target} --fix --quiet") else "red"
-        cprint("⬤ ioptimize", color=color)
+    if quiet or ioptimize:
+        return
+
+    # only display unused imports; --quiet leaves out ruff's summary and its --fix hint, since we have other cli args:
+    if not run_pty_ok(ctx, ruff, f"check --select F401 {target} --quiet"):
+        cprint(
+            "Hint: unused imports can be removed with --ioptimize; this check can be skipped with --quiet",
+            "blue",
+        )
