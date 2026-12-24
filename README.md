@@ -75,6 +75,9 @@ ruff = false
 ty = false
 ```
 
+Set `format = true` in the same section to also check import order and formatting. The checks share one `python` line in
+the output. A project's own `lint` or `fmt` task can add more lines with `edwh.tasks.print_status_group`.
+
 When the project has a `venv` or `.venv` directory, `edwh lint` must run from it (activate it, or run `venv/bin/edwh lint`).
 Otherwise Ty would resolve imports from another environment and report misleading errors. Projects can reuse this check
 with `@task(pre=[edwh.tasks.require_virtualenv])`.
