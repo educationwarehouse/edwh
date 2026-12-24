@@ -2,6 +2,11 @@
 
 <!--next-version-placeholder-->
 
+## v1.26.6 (2026-12-24)
+
+### Fix
+* quote .env values with special characters (#26)
+
 ## v1.26.5 (2026-12-18)
 
 ### Build
