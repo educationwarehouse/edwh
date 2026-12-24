@@ -3009,40 +3009,30 @@ def fmt(
 
     ruff = find_ruff()
 
-    color: Color
+    steps: dict[str, bool] = {}
 
     if isort:
-        color = "green" if run_pty_ok(ctx, ruff, f"check --select I --fix {target} --quiet") else "red"
-        cprint("⬤ isort", color=color)
+        steps["imports sorted"] = run_pty_ok(ctx, ruff, f"check --select I --fix {target} --quiet")
+
+    if ioptimize:
+        # autofix F401 = unused-import
+        steps["unused imports removed"] = run_pty_ok(ctx, ruff, f"check --select F401 {target} --fix --quiet")
 
     if reformat:
         # note: ruff format --quiet also hides what's wrong, so instead pipe stdout to dev null and only show stderr:
-        color = "green" if run_pty_ok(ctx, ruff, f"format {target} > /dev/null") else "red"
-        cprint("⬤ reformat", color=color)
+        steps["formatted"] = run_pty_ok(ctx, ruff, f"format {target} > /dev/null")
 
-    if not quiet and not ioptimize:
-        # print out unused imports:
-        try:
-            # grep remove the --fix suggestion since we have other cli args;
-            # grep piping removes the nice coloring unless we force it;
-            # pipefall would forward ruff's exit code but if grep has no output, it exits with 1.
-            # so we do this fuckery:
-            ctx.run(
-                f"""
-                    ruff_output=$(FORCE_COLOR=1 {ruff} check --select F401 {target})
-                    ruff_exit=$?
-                    echo "$ruff_output" | grep -v -E '(`--fix`|^All checks passed!$)' || true
-                    exit $ruff_exit
-                """,
-                pty=True,
-            )
-        except invoke.exceptions.UnexpectedExit:
-            cprint(
-                "Hint: unused imports can be removed with --ioptimize; this check can be skipped with --quiet",
-                "blue",
-            )
+    if steps:
+        labels = " · ".join(step if ok else colored(f"{step} ✗", "red") for step, ok in steps.items())
+        # padded so that lines of project hooks (such as "frontend") can align with it
+        print(colored(f"⬤ {'python':<8}", "green" if all(steps.values()) else "red"), "", labels)
 
-    elif ioptimize:
-        # else, autofix F401 = unused-import
-        color = "green" if run_pty_ok(ctx, ruff, f"check --select F401 {target} --fix --quiet") else "red"
-        cprint("⬤ ioptimize", color=color)
+    if quiet or ioptimize:
+        return
+
+    # only display unused imports; --quiet leaves out ruff's summary and its --fix hint, since we have other cli args:
+    if not run_pty_ok(ctx, ruff, f"check --select F401 {target} --quiet"):
+        cprint(
+            "Hint: unused imports can be removed with --ioptimize; this check can be skipped with --quiet",
+            "blue",
+        )
